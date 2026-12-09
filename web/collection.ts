@@ -1,7 +1,6 @@
 import type { BaseFirestoreDocument } from './document.js';
 
 import {
-  collection,
   type CollectionReference,
   type DocumentChange,
   type DocumentReference,
@@ -10,6 +9,7 @@ import {
   type QueryDocumentSnapshot,
   type QuerySnapshot,
   type Transaction,
+  collection,
   deleteDoc,
   doc,
   getDocs,
@@ -21,8 +21,11 @@ import { FirestoreDocument } from './document.js';
 import { firestore } from './firestore.js';
 import { buildQuery, type Condition } from './query.js';
 import { type FirestoreData, type FirestoreKey, FirestoreDocumentError } from './types.js';
-import { AsyncQueue } from '../shared/async-queue.js';
-import { newId, parseKey, buildPath } from '../shared/utils.js';
+import { RealtimeListener } from '../shared/realtime.js';
+import { hasPlaceholder, newId, parseKey, buildPath } from '../shared/utils.js';
+
+/** Fields that identify a Condition passed as the first constructor argument */
+const CONDITION_FIELDS = ['where', 'orderBy', 'limit', 'limitToLast', 'startAt', 'startAfter', 'endAt', 'endBefore'];
 
 export class FirestoreCollection<
   CollectionKey = FirestoreKey,
@@ -67,8 +70,7 @@ export class FirestoreCollection<
     } else {
       this._key = undefined;
       this.reference = undefined;
-      delete this.query;
-      this.unwatch();
+      this.initializeQuery();
     }
   }
 
@@ -121,10 +123,44 @@ export class FirestoreCollection<
   protected _condition: Condition | undefined;
   protected _documents: Map<string, Document> = new Map<string, Document>();
 
-  protected _snapshotQueues = [] as AsyncQueue<Document[] | undefined>[];
   protected _cachedDocuments?: Document[];
-  protected _unwatch?: () => void;
-  protected _snapshotGenerator?: AsyncGenerator<Document[]>;
+  protected _preparing = 0;
+  /** Real-time listener shared by watch() and snapshot */
+  protected readonly _realtime = new RealtimeListener<Document[], QuerySnapshot<Data>>(
+    (next, error) => {
+      if (!this.query) {
+        return undefined;
+      }
+      let initial = true;
+      return onSnapshot(
+        this.query,
+        (snapshot) => {
+          if (initial) {
+            initial = false;
+            const activeIds = new Set(snapshot.docs.map((doc) => doc.id));
+            for (const id of this._documents.keys()) {
+              if (!activeIds.has(id)) {
+                this._documents.delete(id);
+              }
+            }
+          }
+          this.applyDocChanges(snapshot.docChanges());
+          this.syncDocumentOrder(snapshot.docs);
+          next(snapshot);
+        },
+        error,
+      );
+    },
+    () => this._cachedDocuments ?? this.toArray(),
+    async () => {
+      this._preparing++;
+      try {
+        return (await this.prepare()) ? undefined : [];
+      } finally {
+        this._preparing--;
+      }
+    },
+  );
 
   public reference?: CollectionReference<Data>;
   protected query?: Query<Data>;
@@ -133,8 +169,15 @@ export class FirestoreCollection<
 
   /**
    * Initializes query from reference and condition
+   * Stops listeners and discards loaded documents, since they belong to the previous query
    */
   protected initializeQuery(): void {
+    if (this._preparing > 0) {
+      this._realtime.reset();
+    } else {
+      this.unwatch();
+    }
+
     if (this.reference !== undefined) {
       if (this._condition !== undefined) {
         this.query = buildQuery(this.reference, this._condition) as Query<Data>;
@@ -145,19 +188,39 @@ export class FirestoreCollection<
       delete this.query;
     }
 
-    this.unwatch();
+    this.resetDocuments();
+  }
+
+  /**
+   * Discards loaded documents and cached results
+   */
+  protected resetDocuments(): void {
+    this._documents.clear();
+    this._cachedDocuments = undefined;
+    this.isLoaded = false;
+  }
+
+  /**
+   * Refreshes the cached document array after the documents map changed
+   */
+  protected refreshCache(): void {
+    if (this._cachedDocuments !== undefined) {
+      this._cachedDocuments = this.toArray();
+    }
   }
 
   constructor(keyOrCondition?: CollectionKey | string[] | string | Condition, condition?: Condition) {
     this._ctor = this.static.documentClass as unknown as typeof this._ctor;
 
-    // Type guard: Check if first argument is a Condition (has required 'where' property)
+    // Type guard: Check if first argument is a Condition (has any Condition field)
     const isCondition = (obj: unknown): obj is Condition => {
-      return obj !== null && typeof obj === 'object' && 'where' in obj && Array.isArray((obj as Condition).where);
+      return (
+        obj !== null && typeof obj === 'object' && !Array.isArray(obj) && CONDITION_FIELDS.some((field) => field in obj)
+      );
     };
 
     // If first argument is a Condition, convert it to the standard pattern
-    if (keyOrCondition && isCondition(keyOrCondition)) {
+    if (condition === undefined && keyOrCondition && isCondition(keyOrCondition)) {
       condition = keyOrCondition;
       keyOrCondition = undefined;
     }
@@ -168,8 +231,8 @@ export class FirestoreCollection<
     if (typeof key === 'string') {
       // If key is a simple string path, use it directly as collection path
       this.reference = collection(firestore(this.static.databaseId), key) as CollectionReference<Data>;
-    } else if (key === undefined && this.static.pathTemplate) {
-      // If no key provided but pathTemplate exists, use pathTemplate directly
+    } else if (key === undefined && this.static.pathTemplate && !hasPlaceholder(this.static.pathTemplate)) {
+      // If no key provided and pathTemplate has no placeholders, use pathTemplate directly
       this.reference = collection(
         firestore(this.static.databaseId),
         this.static.pathTemplate,
@@ -195,7 +258,12 @@ export class FirestoreCollection<
     this.reference = reference;
     if (query !== undefined) {
       this.query = query;
-      this.unwatch();
+      if (this._preparing > 0) {
+        this._realtime.reset();
+      } else {
+        this.unwatch();
+      }
+      this.resetDocuments();
     } else {
       this.initializeQuery();
     }
@@ -204,12 +272,20 @@ export class FirestoreCollection<
   /**
    * Applies query snapshot documents to the collection
    * @param docs - Query document snapshots
+   * @param replace - When true, removes documents missing from `docs` and preserves query order
    */
-  protected applyDocs(docs: QueryDocumentSnapshot<Data>[]): void {
+  protected applyDocs(docs: QueryDocumentSnapshot<Data>[], replace = false): void {
+    const previous = replace ? new Map(this._documents) : this._documents;
+    if (replace) {
+      this._documents.clear();
+    }
     for (const doc of docs) {
-      const existing = this._documents.get(doc.id);
+      const existing = previous.get(doc.id);
       if (existing) {
         (existing as FirestoreDocument<Key, Data>).setDataFromSnapshot(doc as unknown as DocumentSnapshot);
+        if (replace) {
+          this._documents.set(doc.id, existing);
+        }
       } else {
         const created = new this._ctor(doc.ref as unknown as Key, doc, true);
         this._documents.set(doc.id, created);
@@ -243,6 +319,39 @@ export class FirestoreCollection<
   }
 
   /**
+   * Reorders `_documents` to match the query result order when needed
+   */
+  protected syncDocumentOrder(docs: QueryDocumentSnapshot<Data>[]): void {
+    let inOrder = this._documents.size === docs.length;
+    if (inOrder) {
+      let i = 0;
+      for (const id of this._documents.keys()) {
+        if (id !== docs[i++]?.id) {
+          inOrder = false;
+          break;
+        }
+      }
+    }
+    if (inOrder) {
+      return;
+    }
+
+    const previous = new Map(this._documents);
+    this._documents.clear();
+    for (const doc of docs) {
+      const existing = previous.get(doc.id);
+      if (existing) {
+        this._documents.set(doc.id, existing);
+        previous.delete(doc.id);
+      }
+    }
+    for (const [id, doc] of previous) {
+      this._documents.set(id, doc);
+    }
+    this._cachedDocuments = this.toArray();
+  }
+
+  /**
    * Prepares collection for snapshot
    * Override in subclasses to add custom preparation logic
    * @param cache - Whether to use cached data
@@ -266,19 +375,20 @@ export class FirestoreCollection<
       return [];
     }
 
-    const snapshot = await getDocs(this.query);
-    if (!snapshot.docs) {
+    const query = this.query;
+    const snapshot = await getDocs(query);
+    if (this.query !== query || !snapshot.docs) {
       return [];
     }
 
-    this._documents.clear();
-    this.applyDocs(snapshot.docs);
+    this.applyDocs(snapshot.docs, true);
 
     return this._cachedDocuments || [];
   }
 
   /**
    * Saves all documents in the collection
+   * Without a transaction, saves them in a new transaction and restores their state if it fails.
    * @param transaction - Optional transaction to use
    */
   public async save(transaction?: Transaction): Promise<void> {
@@ -286,12 +396,29 @@ export class FirestoreCollection<
       for (const document of this._documents.values()) {
         await document.save(false, transaction);
       }
-    } else {
-      await runTransaction(firestore(this.static.databaseId), async (transaction) => {
-        for (const document of this._documents.values()) {
+      return;
+    }
+
+    const documents = this.toArray().filter((document) => document.isNew || document.isDirty);
+    if (documents.length === 0) {
+      return;
+    }
+    const states = documents.map((document) => document.captureState());
+    const restore = (): void => {
+      documents.forEach((document, i) => document.restoreState(states[i]));
+    };
+
+    const db = this.reference?.firestore ?? firestore(this.static.databaseId);
+    try {
+      await runTransaction(db, async (transaction) => {
+        restore(); // a retried attempt starts from the unsaved state
+        for (const document of documents) {
           await document.save(false, transaction);
         }
       });
+    } catch (error) {
+      restore();
+      throw error;
     }
   }
 
@@ -312,7 +439,7 @@ export class FirestoreCollection<
    * @returns Document or undefined if not found
    */
   public find(id: string): Document | undefined {
-    return this.reference ? this.documents.get(id) : undefined;
+    return this.documents.get(id);
   }
 
   /**
@@ -332,6 +459,7 @@ export class FirestoreCollection<
     await document.save(true, transaction);
 
     this._documents.set(reference.id, document);
+    this.refreshCache();
     return document;
   }
 
@@ -371,14 +499,19 @@ export class FirestoreCollection<
       return;
     }
 
-    const reference = doc(this.reference, id);
-
-    if (transaction) {
-      transaction.delete(reference);
+    const existing = this._documents.get(id);
+    if (existing) {
+      await existing.delete(transaction);
     } else {
-      await deleteDoc(reference);
+      const reference = doc(this.reference, id);
+      if (transaction) {
+        transaction.delete(reference);
+      } else {
+        await deleteDoc(reference);
+      }
     }
     this._documents.delete(id);
+    this.refreshCache();
   }
 
   /**
@@ -397,94 +530,32 @@ export class FirestoreCollection<
 
   /**
    * Gets an async generator for real-time document updates
-   * Returns the same generator instance on subsequent calls
+   * Returns the same generator instance while it is running.
+   * The generator ends on `break`, `unwatch()`, a change of key/condition or a listener error.
    * @yields Array of documents on each change
    */
   public get snapshot(): AsyncGenerator<Document[]> {
-    if (this._snapshotGenerator) {
-      return this._snapshotGenerator;
-    }
-
-    const generator = async function* (this: FirestoreCollection<CollectionKey, Key, Data, Document>) {
-      if (!(await this.prepare())) {
-        yield [];
-        this._snapshotGenerator = undefined;
-        return;
-      }
-
-      const queue = new AsyncQueue<Document[] | undefined>();
-
-      if (this._cachedDocuments !== undefined) {
-        queue.enqueue(this._cachedDocuments);
-      }
-      this._snapshotQueues.push(queue);
-
-      if (this._unwatch === undefined) {
-        this.watch((_snapshot?: QuerySnapshot<Data>) => {
-          this._cachedDocuments = this.toArray();
-          this._snapshotQueues.forEach((queue) => {
-            queue.enqueue(this._cachedDocuments as Document[]);
-          });
-        });
-      }
-
-      while (this._unwatch !== undefined) {
-        const document = await queue.dequeue();
-        if (document === undefined) {
-          break;
-        }
-        yield document;
-      }
-
-      const index = this._snapshotQueues.indexOf(queue);
-      if (index >= 0) {
-        this._snapshotQueues.splice(index, 1);
-        if (this._snapshotQueues.length === 0) {
-          this.unwatch();
-        }
-      }
-      this._snapshotGenerator = undefined;
-    }.call(this);
-
-    this._snapshotGenerator = generator;
-    return generator;
+    return this._realtime.snapshot;
   }
 
   /**
-   * Watches collection for real-time updates
-   * @param callback - Called on each snapshot update
+   * Watches collection for real-time updates (can be used together with `snapshot`)
+   * @param callback - Called on each snapshot update, or with undefined when the listener failed
+   * @returns Function to cancel this watch
    * @throws {FirestoreDocumentError} If watch is already active
    */
-  public watch(callback: (snapshot?: QuerySnapshot<Data>) => void): void {
-    if (!this.query) {
-      return;
-    }
-
-    if (this._unwatch !== undefined) {
+  public watch(callback: (snapshot?: QuerySnapshot<Data>) => void): () => void {
+    if (this._realtime.isWatching) {
       throw new FirestoreDocumentError('watch is already called');
     }
-
-    this._unwatch = onSnapshot(
-      this.query,
-      (snapshot: QuerySnapshot<Data>) => {
-        this.applyDocChanges(snapshot.docChanges());
-        callback(snapshot);
-      },
-      (_error) => {
-        callback(undefined);
-      },
-    );
+    return this._realtime.watch(callback);
   }
 
   /**
-   * Cancels all active snapshot listeners
+   * Cancels all active snapshot listeners and ends running `snapshot` generators
    */
   public unwatch(): void {
-    if (this._unwatch) {
-      this._unwatch();
-      this._unwatch = undefined;
-      this._snapshotQueues = [];
-    }
+    this._realtime.close();
   }
 
   /**
@@ -498,16 +569,12 @@ export class FirestoreCollection<
       this._key = keyOrPath as CollectionKey | string[];
     }
 
-    const pathSegments = buildPath(this._key, this.static.pathTemplate);
-    if (pathSegments !== undefined) {
-      // Build collection reference from Firestore instance
-      this.reference = collection(firestore(this.static.databaseId), pathSegments) as CollectionReference<Data>;
-      this.condition = this._condition;
-    } else {
-      this.reference = undefined;
-      delete this.query;
-    }
-    this.unwatch();
+    const path = buildPath(this._key, this.static.pathTemplate);
+    this.reference =
+      path !== undefined
+        ? (collection(firestore(this.static.databaseId), path) as CollectionReference<Data>)
+        : undefined;
+    this.initializeQuery();
   }
 
   /**
@@ -517,6 +584,6 @@ export class FirestoreCollection<
   protected setReference(ref: CollectionReference<Data>): void {
     this.reference = ref;
     this._key = parseKey<CollectionKey>(ref.path, this.static.pathTemplate);
-    this.condition = this._condition;
+    this.initializeQuery();
   }
 }
