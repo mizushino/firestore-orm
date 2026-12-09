@@ -15,7 +15,8 @@ export type WhereClause = [fieldPath: string | FieldPath, opStr: WhereFilterOp, 
  * Query condition configuration
  *
  * Defines filtering, ordering, pagination and cursor options for Firestore queries.
- * The `where` field is required to distinguish Condition from Key when used as first argument.
+ * When passed as the first argument of a collection constructor, an object with any of these
+ * fields is treated as a Condition rather than a collection key.
  *
  * @example
  * ```typescript
@@ -28,17 +29,16 @@ export type WhereClause = [fieldPath: string | FieldPath, opStr: WhereFilterOp, 
  *   limit: 10
  * };
  *
- * // Just orderBy or limit - use empty where array
+ * // Just orderBy or limit
  * const condition2: Condition = {
- *   where: [],
  *   orderBy: ['createdAt', 'desc'],
  *   limit: 10
  * };
  * ```
  */
 export interface Condition {
-  /** Array of where clauses (all conditions are AND-ed together). Required field. */
-  where: WhereClause[];
+  /** Array of where clauses (all conditions are AND-ed together) */
+  where?: WhereClause[];
   /** Maximum number of documents to return */
   limit?: number;
   /** Maximum number of documents to return from the end of the result set */
