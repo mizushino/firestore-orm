@@ -1,3 +1,4 @@
+import { getApp } from 'firebase/app';
 import { type Firestore, deleteField, getFirestore } from 'firebase/firestore';
 
 /**
@@ -16,7 +17,7 @@ const _firestores = new Map<string, Firestore>();
  * @example
  * ```typescript
  * import { getFirestore } from 'firebase/firestore';
- * import { setupFirestore } from 'firestore-orm/web';
+ * import { setupFirestore } from '@mzsn/firestore/web';
  *
  * const db = getFirestore(app);
  * setupFirestore(db); // Register default database
@@ -31,14 +32,18 @@ export function setupFirestore(db: Firestore, databaseId = ''): void {
 
 /**
  * Gets or initializes the Firestore instance for a specific database ID
+ *
+ * If no instance was registered with setupFirestore(), the database with the given ID
+ * of the default app is used.
+ *
  * @param databaseId - Database ID (default: '')
  * @returns Firestore instance
  */
 export function firestore(databaseId = ''): Firestore {
   let db = _firestores.get(databaseId);
   if (!db) {
-    // Auto-initialize default database
-    db = getFirestore();
+    // Auto-initialize from the default app (named database if databaseId is given)
+    db = databaseId ? getFirestore(getApp(), databaseId) : getFirestore();
     _firestores.set(databaseId, db);
   }
   return db;
