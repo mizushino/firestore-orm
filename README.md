@@ -9,7 +9,7 @@ TypeScript-first ORM library for Firestore with support for both client-side (we
 
 **✨ Key Features:**
 - **ActiveRecord & Repository patterns** - Intuitive document and collection management
-- **Automatic change tracking** - Only modified fields are saved via Proxy
+- **Automatic change tracking** - Only modified fields are saved
 - **Auto-generated IDs** - Optional automatic ID generation with `defaultKey`
 - **Lifecycle hooks** - Built-in validation and timestamp management with `beforeSave`/`afterSave`
 - **Works everywhere** - Both `firebase` (web) and `firebase-admin` (server) SDKs
@@ -263,15 +263,15 @@ import { FirestoreDocument } from '@mzsn/firestore/admin';
 
 // Auto-generate time-based IDs for each new instance
 class Post extends FirestoreDocument<PostKey, PostData> {
-  protected static pathTemplate = 'posts/{postId}';
+  public static pathTemplate = 'posts/{postId}';
 
   // Auto-generate unique, sortable, and verifiable ID for each new instance
-  protected static get defaultKey(): PostKey {
+  public static get defaultKey(): PostKey {
     return { postId: timeId() };  // 26 chars: 13-digit timestamp + 13 random
   }
 
   // Fresh default data with current timestamp
-  protected static get defaultData(): PostData {
+  public static get defaultData(): PostData {
     return {
       title: '',
       content: '',
@@ -287,13 +287,13 @@ await post.save();  // Saved with auto-generated ID
 
 // Singleton pattern - always same document
 class AppConfig extends FirestoreDocument<ConfigKey, ConfigData> {
-  protected static pathTemplate = 'config/{configId}';
+  public static pathTemplate = 'config/{configId}';
 
-  protected static get defaultKey(): ConfigKey {
+  public static get defaultKey(): ConfigKey {
     return { configId: 'app-settings' };  // Always references the same document
   }
 
-  protected static get defaultData(): ConfigData {
+  public static get defaultData(): ConfigData {
     return {
       theme: 'light',
       language: 'en',
@@ -326,7 +326,7 @@ interface PostData extends FirestoreData {
 }
 
 class Post extends FirestoreDocument<PostKey, PostData> {
-  protected static pathTemplate = 'users/{userId}/posts/{postId}';
+  public static pathTemplate = 'users/{userId}/posts/{postId}';
 }
 
 // Creates document at: users/user123/posts/post456
@@ -335,7 +335,8 @@ const post = new Post({ userId: 'user123', postId: 'post456' });
 
 ### Change Tracking
 
-All data access goes through a Proxy that automatically tracks changes:
+Changes are detected by comparing `data` with the state last loaded from or saved to Firestore,
+so nested objects, arrays and in-place `Date` changes are included:
 
 ```ts
 const user = new User({ id: 'user123' });
@@ -351,6 +352,13 @@ console.log(user.isDirty);  // true
 await user.save();  // Only sends {name: 'Jane', age: 30} to Firestore
 console.log(user.isDirty);  // false
 ```
+
+Fields saved with a FieldValue transform (`increment()`, `serverTimestamp()`, `arrayUnion()`, ...)
+are removed from `data` after the save, because only Firestore knows the resulting value.
+Call `get()` to read them; `set()` without arguments throws until the document is reloaded or those fields are assigned (for example in `beforeSave()`).
+
+While `watch()` or `snapshot` is active, incoming data replaces the document data, including unsaved local changes.
+Reads and writes of one document (`get()`, `save()`, `set()`, `update()`, `delete()`) run one at a time: a call made while another is in progress waits for it to finish.
 
 ## API Reference
 
@@ -368,7 +376,7 @@ constructor(key?, data?, exists?)
 
 #### Properties
 
-- `data: Data` - Data proxy with change tracking
+- `data: Data` - Document data (plain object; changes are detected on save)
 - `key: Key` - Document key object
 - `id: string` - Document ID
 - `exists: boolean` - Whether document exists in Firestore
@@ -429,6 +437,8 @@ await user.delete(transaction);
 ##### `watch(callback?): () => void`
 
 Watch document for real-time updates. Returns unsubscribe function.
+The callback receives `undefined` when the document does not exist (or was deleted), or when the listener fails.
+Calling `watch()` again replaces the previous callback.
 
 ```ts
 const unsubscribe = user.watch((data) => {
@@ -439,14 +449,41 @@ const unsubscribe = user.watch((data) => {
 unsubscribe();
 ```
 
-##### `snapshot<T>(): AsyncGenerator<T>`
+##### `snapshot: AsyncGenerator<Document>`
 
-Async generator for real-time updates.
+Async generator (getter) for real-time updates. It also yields when the document does not exist (check `exists`).
+The generator ends and its listener is released on `break`, `unwatch()`, or a listener error.
 
 ```ts
-for await (const user of new User({ id: 'user123' }).snapshot()) {
-  console.log('Current:', user.data);
+for await (const user of new User({ id: 'user123' }).snapshot) {
+  console.log('Current:', user.exists ? user.data : 'deleted');
   if (someCondition) break;
+}
+```
+
+##### `unwatch(): void`
+
+Cancel the `watch()` callback and listener, and end running `snapshot` generators.
+
+```ts
+user.unwatch();
+```
+
+##### `captureState(): DocumentSaveState` / `restoreState(state): void`
+
+Writes through a `Transaction` or `WriteBatch` mark the document as saved before the commit.
+Capture the state beforehand and restore it if the commit fails or the transaction is retried
+(`collection.save()`, `batchSave()` and `batchDelete()` do this automatically).
+
+```ts
+const state = user.captureState();
+try {
+  const batch = db.batch();
+  await user.save(false, batch);
+  await batch.commit();
+} catch (error) {
+  user.restoreState(state);
+  throw error;
 }
 ```
 
@@ -477,7 +514,7 @@ interface UserData extends FirestoreData {
 }
 
 class User extends FirestoreDocument<UserKey, UserData> {
-  protected static pathTemplate = 'users/{id}';
+  public static pathTemplate = 'users/{id}';
 
   // Validation before save
   protected beforeSave(): void {
@@ -511,8 +548,8 @@ class User extends FirestoreDocument<UserKey, UserData> {
 
 ```ts
 class UserCollection extends FirestoreCollection<never, UserKey, UserData, User> {
-  protected static pathTemplate = 'users';  // Top-level collection
-  protected static documentClass = User;
+  public static pathTemplate = 'users';  // Top-level collection
+  public static documentClass = User;
 }
 
 // For subcollections, define CollectionKey type
@@ -521,8 +558,8 @@ interface PostCollectionKey {
 }
 
 class PostCollection extends FirestoreCollection<PostCollectionKey, PostKey, PostData, Post> {
-  protected static pathTemplate = 'users/{userId}/posts';
-  protected static documentClass = Post;
+  public static pathTemplate = 'users/{userId}/posts';
+  public static documentClass = Post;
 }
 
 // Usage
@@ -550,14 +587,15 @@ const userPosts = new PostCollection({ userId: 'user123' });  // For subcollecti
 
 #### Methods
 
-##### `get(cache?): Promise<this>`
+##### `get(transaction?, cache?): Promise<Document[]>`
 
-Load documents matching query.
+Load documents matching query. The admin SDK also accepts a transaction (`get(transaction)`);
+a boolean first argument is treated as `cache`. The web SDK signature is `get(cache?)`.
 
 ```ts
 class UserCollection extends FirestoreCollection<never, UserKey, UserData, User> {
-  protected static pathTemplate = 'users';
-  protected static documentClass = User;
+  public static pathTemplate = 'users';
+  public static documentClass = User;
 }
 
 const users = new UserCollection({
@@ -653,31 +691,33 @@ const userArray = await users.docs();
 const freshUserArray = await users.docs(true); // Force reload
 ```
 
-##### `watch(callback): void`
+##### `watch(callback): () => void`
 
-Watch collection for real-time updates.
+Watch collection for real-time updates. Returns unsubscribe function.
+The callback receives `undefined` when the listener fails. Can be used together with `snapshot`.
 
 ```ts
-users.watch((snapshot) => {
+const unsubscribe = users.watch((snapshot) => {
   console.log(`Collection has ${users.documents.size} documents`);
-  console.log('Changes:', snapshot.docChanges());
+  console.log('Changes:', snapshot?.docChanges());
 });
 ```
 
 ##### `unwatch(): void`
 
-Cancel all active snapshot listeners.
+Cancel all active snapshot listeners. Running `snapshot` generators end.
 
 ```ts
 users.unwatch();
 ```
 
-##### `snapshot(): AsyncGenerator<Document[]>`
+##### `snapshot: AsyncGenerator<Document[]>`
 
-Async generator for real-time collection updates.
+Async generator (getter) for real-time collection updates.
+The generator ends on `break`, `unwatch()`, a change of `key`/`condition`, or a listener error.
 
 ```ts
-for await (const documents of users.snapshot()) {
+for await (const documents of users.snapshot) {
   console.log('Documents updated:', documents.length);
   for (const doc of documents) {
     console.log(doc.data);
@@ -688,6 +728,8 @@ for await (const documents of users.snapshot()) {
 ### Batch Operations
 
 Batch operations are provided as standalone functions that handle Firestore's 500-document batch limit automatically.
+Documents are grouped by database, and each batch of 500 is committed independently (the whole call is not atomic).
+If a batch fails, its documents are restored to their unsaved state and the error is thrown after all batches have finished.
 
 ```ts
 import { batchSave, batchDelete } from '@mzsn/firestore/admin';
@@ -768,7 +810,7 @@ interface CommentData extends FirestoreData {
 }
 
 class Comment extends FirestoreDocument<CommentKey, CommentData> {
-  protected static pathTemplate = 'users/{userId}/posts/{postId}/comments/{commentId}';
+  public static pathTemplate = 'users/{userId}/posts/{postId}/comments/{commentId}';
 }
 
 // For accessing a single comment
@@ -785,8 +827,8 @@ interface CommentCollectionKey {
 }
 
 class CommentCollection extends FirestoreCollection<CommentCollectionKey, CommentKey, CommentData, Comment> {
-  protected static pathTemplate = 'users/{userId}/posts/{postId}/comments';
-  protected static documentClass = Comment;
+  public static pathTemplate = 'users/{userId}/posts/{postId}/comments';
+  public static documentClass = Comment;
 }
 
 const comments = new CommentCollection({ userId: 'user123', postId: 'post456' });
@@ -831,7 +873,7 @@ interface UserData extends FirestoreData {
 }
 
 class User extends FirestoreDocument<UserKey, UserData> {
-  protected static pathTemplate = 'users/{id}';
+  public static pathTemplate = 'users/{id}';
 
   protected beforeSave(): void {
     if (this.data.age < 0) {
@@ -1065,7 +1107,7 @@ Updating user...
 
 ```
 firestore-orm/
-├── shared/         # Common code (types, utils, async-queue)
+├── shared/         # Common code (types, utils, async-queue, realtime, batch)
 ├── web/            # Client-side implementation (firebase/firestore)
 ├── admin/          # Server-side implementation (firebase-admin/firestore)
 ├── test/           # Test files (not published to npm)

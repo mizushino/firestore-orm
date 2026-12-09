@@ -5,7 +5,7 @@
 This is a TypeScript-first ORM library for Firestore that supports both client-side (web) and server-side (admin) environments.
 
 **Design Patterns:**
-- **Document**: ActiveRecord pattern with automatic change tracking via Proxy
+- **Document**: ActiveRecord pattern with automatic change tracking (compared with the last loaded/saved data)
 - **Collection**: Repository pattern for querying and managing document collections
 - **Dual SDK Support**: Works seamlessly with both `firebase` (web) and `firebase-admin` (server)
 
@@ -16,7 +16,9 @@ firestore-orm/
 ├── shared/              # Common utilities and types
 │   ├── types.ts        # FirestoreKey, FirestoreData, FirestoreValue, etc.
 │   ├── utils.ts        # deepEqual, parseKey, buildPath, newId, timeId
-│   └── async-queue.ts  # AsyncQueue for real-time updates
+│   ├── async-queue.ts  # AsyncQueue for real-time updates
+│   ├── realtime.ts     # RealtimeListener shared by watch() and snapshot
+│   └── batch.ts        # runInBatches used by batchSave/batchDelete
 ├── web/                # Client-side implementation (firebase/firestore)
 │   ├── document.ts     # FirestoreDocument for web
 │   ├── collection.ts   # FirestoreCollection for web
@@ -50,10 +52,10 @@ firestore-orm/
 
 **Key Features:**
 - **CRUD Operations**: `get()`, `save()`, `set()`, `update()`, `delete()`
-- **Change Tracking**: Proxy-based automatic dirty detection
+- **Change Tracking**: Automatic dirty detection by comparing with the last loaded/saved data
 - **Auto-generated IDs**: Optional automatic ID generation with `defaultKey`
 - **Lifecycle Hooks**: Built-in validation and timestamp management with `beforeSave`/`afterSave`
-- **Real-time Updates**: `watch()` and `snapshot()` for live data
+- **Real-time Updates**: `watch()` and `snapshot` for live data
 - **Serialization**: Automatic Date ↔ Timestamp conversion
 - **Transaction Support**: All methods support `Transaction` and `WriteBatch`
 - **Path Templates**: Flexible path building with placeholders like `users/{uid}`
@@ -63,10 +65,10 @@ firestore-orm/
 import { FirestoreDocument, FirestoreCollection, newId, timeId } from '@mzsn/firestore/admin';
 
 class User extends FirestoreDocument<UserKey, UserData> {
-  protected static pathTemplate = 'users/{uid}';
+  public static pathTemplate = 'users/{uid}';
 
   // Required: Define default data structure (use getter for dynamic values)
-  protected static get defaultData(): UserData {
+  public static get defaultData(): UserData {
     return {
       name: '',
       email: '',
@@ -78,18 +80,18 @@ class User extends FirestoreDocument<UserKey, UserData> {
 // Basic usage with explicit key
 const user = new User({ uid: 'user123' });
 await user.get();
-user.data.name = 'John';  // Change tracked via Proxy
+user.data.name = 'John';  // Change detected on save
 await user.save();        // Only saves 'name' field (dirty tracking)
 
 // Example 1: Auto-generate random IDs and timestamps using getters
 class Post extends FirestoreDocument<PostKey, PostData> {
-  protected static pathTemplate = 'posts/{postId}';
+  public static pathTemplate = 'posts/{postId}';
 
-  protected static get defaultKey(): PostKey {
+  public static get defaultKey(): PostKey {
     return { postId: newId() };  // New ID generated each time
   }
 
-  protected static get defaultData(): PostData {
+  public static get defaultData(): PostData {
     return {
       title: '',
       content: '',
@@ -104,13 +106,13 @@ await post.save();
 
 // Example 2: Singleton pattern with fixed defaultKey
 class AppConfig extends FirestoreDocument<AppConfigKey, AppConfigData> {
-  protected static pathTemplate = 'config/{configId}';
+  public static pathTemplate = 'config/{configId}';
 
-  protected static get defaultKey(): AppConfigKey {
+  public static get defaultKey(): AppConfigKey {
     return { configId: 'app-settings' };  // Always same document
   }
 
-  protected static get defaultData(): AppConfigData {
+  public static get defaultData(): AppConfigData {
     return {
       theme: 'light',
       language: 'en',
@@ -195,7 +197,7 @@ for (const [id, user] of users.documents) {
 ```
 
 **Key Properties:**
-- `data` - Proxied data object with change tracking
+- `data` - Document data (plain object; changes are detected on save)
 - `key` - Document key object
 - `id` - Document ID
 - `exists` - Whether document exists in Firestore
@@ -211,8 +213,10 @@ for (const [id, user] of users.documents) {
 - `update(transaction?)` - Update only changed fields
 - `delete(transaction?)` - Delete document
 - `watch(callback?)` - Real-time listener (returns unsubscribe function)
-- `snapshot()` - AsyncGenerator for real-time updates
+- `unwatch()` - Cancel the listener and end `snapshot` generators
+- `snapshot` - AsyncGenerator for real-time updates
 - `toObject()` - Get deep copy of data
+- `captureState()` / `restoreState(state)` - Roll back change tracking after a failed Transaction/WriteBatch commit
 
 **Lifecycle Hooks:**
 - `beforeSave()` - Called before save/set/update
@@ -228,15 +232,15 @@ for (const [id, user] of users.documents) {
 - **Query Support**: Full Firestore query API via `Condition` interface
 - **CRUD Operations**: `get()`, `add()`, `set()`, `delete()`
 - **Document Management**: Map-based document cache
-- **Real-time Updates**: `watch()` and `snapshot()`
+- **Real-time Updates**: `watch()` and `snapshot`
 - **Batch Operations**: Via separate `batchSave()` and `batchDelete()` functions
 
 **Usage Example:**
 ```typescript
 // Define Collection class for top-level collection
 class UserCollection extends FirestoreCollection<never, UserKey, UserData, User> {
-  protected static pathTemplate = 'users';
-  protected static documentClass = User;
+  public static pathTemplate = 'users';
+  public static documentClass = User;
 }
 
 // Use the collection
@@ -257,8 +261,8 @@ interface PostCollectionKey {
 }
 
 class PostCollection extends FirestoreCollection<PostCollectionKey, PostKey, PostData, Post> {
-  protected static pathTemplate = 'users/{userId}/posts';
-  protected static documentClass = Post;
+  public static pathTemplate = 'users/{userId}/posts';
+  public static documentClass = Post;
 }
 
 const userPosts = new PostCollection({ userId: 'user123' });
@@ -272,12 +276,12 @@ await userPosts.get();
 **Key Properties:**
 - `documents` - Map<string, Document> of loaded documents
 - `reference` - Firestore CollectionReference
-- `key` - Collection key (string array)
+- `key` - Collection key (`CollectionKey` object or string array)
 - `condition` - Query conditions
 - `isLoaded` - Whether collection has been loaded
 
 **Important Methods:**
-- `get(cache?)` - Load documents matching query
+- `get(transaction?, cache?)` - Load documents matching query (admin; web is `get(cache?)`)
 - `add(data?, transaction?)` - Create document with auto-generated ID
 - `set(id, data, transaction?)` - Create/update document with specific ID
 - `delete(id, transaction?)` - Delete document by ID
@@ -286,9 +290,9 @@ await userPosts.get();
 - `find(id)` - Find document by ID (cache only)
 - `toArray()` - Convert documents to array
 - `docs(force?)` - Get all documents as array
-- `watch(callback)` - Real-time listener
+- `watch(callback)` - Real-time listener (returns unsubscribe function; throws if already watching)
 - `unwatch()` - Cancel all listeners
-- `snapshot()` - AsyncGenerator for real-time updates
+- `snapshot` - AsyncGenerator for real-time updates
 
 ### 3. Query Builder
 
@@ -299,15 +303,9 @@ await userPosts.get();
 **Condition Interface:**
 ```typescript
 interface Condition {
-  where?: Array<{
-    fieldPath: string | FieldPath;
-    opStr: WhereFilterOp;  // '==', '!=', '<', '<=', '>', '>=', 'array-contains', 'in', etc.
-    value: unknown;
-  }>;
-  orderBy?: {
-    fieldPath: string | FieldPath;
-    directionStr?: 'asc' | 'desc';
-  };
+  // An object with any Condition field is treated as a Condition (not a key) in the collection constructor
+  where?: Array<[fieldPath: string | FieldPath, opStr: WhereFilterOp, value: unknown]>;
+  orderBy?: [fieldPath: string | FieldPath, directionStr?: 'asc' | 'desc'];
   limit?: number;
   limitToLast?: number;
   startAfter?: DocumentSnapshot;
@@ -326,7 +324,7 @@ interface Condition {
 Batch operations are standalone functions that automatically chunk documents into batches of 500 (Firestore's limit):
 
 ```typescript
-import { batchSave, batchDelete } from 'firestore-orm/admin';
+import { batchSave, batchDelete } from '@mzsn/firestore/admin';
 
 // Save up to 1000s of documents
 await batchSave([user1, user2, user3, /* ... */]);
@@ -352,13 +350,13 @@ await batchDelete([user1, user2, user3]);
 
 **File**: [shared/async-queue.ts](shared/async-queue.ts)
 
-Used internally for managing real-time snapshot streams in `snapshot()` AsyncGenerator methods.
+Used internally by `RealtimeListener` ([shared/realtime.ts](shared/realtime.ts)), which shares one Firestore listener between `watch()` and the `snapshot` generators of documents and collections.
 
 ## Design Considerations
 
-### 1. Proxy-based Change Tracking
+### 1. Change Tracking
 
-**Implementation**: Document data is wrapped in a Proxy that intercepts all property access and modifications.
+**Implementation**: `data` is a plain object (`_id` is a non-enumerable accessor returning the document ID). Changes are detected by comparing it with the data last loaded from / saved to Firestore (`_original`). The values actually written become the new baseline, so edits made while a save is in flight stay dirty.
 
 **Benefits**:
 - Automatic dirty tracking without manual marking
@@ -366,8 +364,11 @@ Used internally for managing real-time snapshot streams in `snapshot()` AsyncGen
 - Clean API - developers don't need to think about change tracking
 
 **Considerations**:
-- Small performance overhead (negligible in practice)
-- Nested objects are also proxied recursively
+- `isDirty` / `update()` compare data with the baseline (cost grows with document size)
+- Nested objects, arrays and in-place `Date` changes are detected; `update()` writes whole top-level fields
+- Fields written with FieldValue transforms (`increment()`, `serverTimestamp()`, ...) are removed from `data` after saving, since only the server knows their value; reload or reassign them before `set()`
+- Real-time listeners replace data with incoming server data (unsaved local changes are lost)
+- Reads and writes of one document run one at a time (a per-document queue); a save that overlapped a listener update records nothing, the server data wins
 
 ### 2. Path Templates
 
@@ -387,16 +388,19 @@ Used internally for managing real-time snapshot streams in `snapshot()` AsyncGen
 
 **Two APIs**:
 1. **`watch(callback)`** - Traditional callback-based listener
-2. **`snapshot()`** - Modern AsyncGenerator for `for await` loops
+2. **`snapshot`** - Modern AsyncGenerator for `for await` loops
 
 **Memory Management**:
-- `unwatch()` cancels all active listeners
-- AsyncQueue handles cleanup on generator exit
-- No memory leaks from forgotten listeners
+- `unwatch()` cancels all active listeners and ends running `snapshot` generators
+- Generators clean up in `finally`, so `break` out of `for await` releases the listener
+- `watch()` and `snapshot` share one listener; it stops when neither is in use
 
 ### 4. Transaction & Batch Support
 
-**All write operations accept optional `transaction` or `batch` parameters:**
+**All write operations accept optional `transaction` or `batch` parameters.**
+With a transaction/batch, the document is marked as saved before the commit; use
+`captureState()` / `restoreState()` to roll back on failure or retry (`collection.save()`
+and `batchSave()`/`batchDelete()` do this automatically).
 
 ```typescript
 import { runTransaction } from 'firebase-admin/firestore';
@@ -441,6 +445,7 @@ npm run test:web
 ```bash
 npm run build   # Compile TypeScript
 npm run clean   # Remove dist/
+npm run lint    # ESLint (eslint.config.mjs)
 ```
 
 ### Publishing
@@ -471,7 +476,8 @@ When working with this codebase:
    - Define `pathTemplate`, `databaseId`, and `documentClass` as `public static` properties in subclasses
    - Constructor signature: `new UserCollection(key?, condition?)`
 11. **Batch limit**: Firestore has 500-document batch limit (handled automatically)
-12. **instanceof issue**: When testing locally with `file:../..` dependencies, `instanceof DocumentReference` may fail due to module duplication. Use duck typing or ensure proper module resolution.
+12. **Cloning**: Use `deepClone()` (shared/utils.ts), never `structuredClone`, for document data - it keeps Timestamp/DocumentReference/FieldValue instances intact
+13. **instanceof issue**: When testing locally with `file:../..` dependencies, `instanceof DocumentReference` may fail due to module duplication. Use duck typing or ensure proper module resolution.
 
 ## References
 
