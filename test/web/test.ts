@@ -1,7 +1,23 @@
 import { initializeApp } from 'firebase/app';
-import { getFirestore, connectFirestoreEmulator } from 'firebase/firestore';
+import {
+  type FieldValue,
+  getFirestore,
+  connectFirestoreEmulator,
+  increment,
+  serverTimestamp,
+  writeBatch,
+} from 'firebase/firestore';
 
-import { FirestoreDocument, FirestoreCollection, setupFirestore, batchDelete, newId } from '../../web';
+import {
+  FirestoreDocument,
+  FirestoreCollection,
+  setupFirestore,
+  batchSave,
+  batchDelete,
+  DELETE_FIELD,
+  FirestoreDocumentError,
+  newId,
+} from '../../web';
 
 // Initialize Firebase with dummy config (emulator doesn't need real credentials)
 const app = initializeApp({
@@ -378,6 +394,289 @@ async function testCollectionInheritance(): Promise<void> {
   console.log('\n✓ Collection inheritance test completed');
 }
 
+interface RichData {
+  count: number | FieldValue;
+  nickname?: string | FieldValue;
+  meta: { note: string; extra?: string };
+  tags: string[];
+  updatedAt: Date | FieldValue;
+}
+
+class RichDocument extends FirestoreDocument<{ id: string }, RichData> {
+  public static pathTemplate = 'test_rich/{id}';
+
+  public static get defaultData(): RichData {
+    return {
+      count: 0,
+      meta: { note: 'init' },
+      tags: [],
+      updatedAt: new Date(),
+    };
+  }
+}
+
+async function testFieldValueAndDeleteField(): Promise<void> {
+  console.log('\n=== Testing FieldValue, DELETE_FIELD & Nested Change Tracking ===');
+
+  const doc = new RichDocument({ id: 'rich-1' });
+  doc.data.meta = { note: 'hello', extra: undefined };
+  doc.data.tags = ['a'];
+  doc.data.nickname = 'nick';
+  await doc.save();
+
+  if (doc.isDirty) {
+    throw new Error('Nested undefined property should not leave document dirty after save');
+  }
+
+  // In-place nested object, array, and Date mutations
+  doc.data.meta.note = 'world';
+  doc.data.tags.push('b');
+  (doc.data.updatedAt as Date).setTime(1700000000000);
+  if (!doc.isDirty) {
+    throw new Error('In-place nested/array/Date mutations should mark document dirty');
+  }
+  await doc.save();
+
+  const check1 = new RichDocument({ id: 'rich-1' });
+  await check1.get();
+  if (
+    check1.data.meta.note !== 'world' ||
+    check1.data.tags.length !== 2 ||
+    (check1.data.updatedAt as Date).getTime() !== 1700000000000
+  ) {
+    throw new Error('In-place mutations did not persist properly');
+  }
+
+  // FieldValue transforms: increment and serverTimestamp
+  check1.data.count = increment(5);
+  check1.data.updatedAt = serverTimestamp();
+  await check1.save();
+
+  if ('count' in check1.data || 'updatedAt' in check1.data) {
+    throw new Error('Transform fields should be removed from data after save');
+  }
+
+  let threwOnSet = false;
+  try {
+    await check1.set();
+  } catch (err) {
+    if (err instanceof FirestoreDocumentError) {
+      threwOnSet = true;
+    }
+  }
+  if (!threwOnSet) {
+    throw new Error('set() without arguments should throw FirestoreDocumentError for stale transform fields');
+  }
+
+  await check1.get();
+  if (check1.data.count !== 5 || !(check1.data.updatedAt instanceof Date)) {
+    throw new Error(`Expected count=5 and Date updatedAt after reload, got ${String(check1.data.count)}`);
+  }
+
+  // set() succeeds after reload
+  await check1.set();
+
+  // DELETE_FIELD and undefined field removal
+  check1.data.nickname = DELETE_FIELD;
+  await check1.save();
+  if ('nickname' in check1.data) {
+    throw new Error('Field deleted with DELETE_FIELD should be dropped from data');
+  }
+
+  const check2 = new RichDocument({ id: 'rich-1' });
+  await check2.get();
+  if ('nickname' in check2.data) {
+    throw new Error('Field deleted with DELETE_FIELD should not exist in Firestore');
+  }
+
+  check2.data.nickname = 'temp';
+  await check2.save();
+  check2.data.nickname = undefined;
+  await check2.save();
+  const check3 = new RichDocument({ id: 'rich-1' });
+  await check3.get();
+  if ('nickname' in check3.data) {
+    throw new Error('Field deleted with undefined should not exist in Firestore');
+  }
+
+  await check3.delete();
+  console.log('✓ FieldValue, DELETE_FIELD & nested change tracking passed');
+}
+
+async function testSnapshotAndRealtimeOrdering(): Promise<void> {
+  console.log('\n=== Testing Snapshot Generator & Realtime Ordering ===');
+
+  const doc = new UserDocument({ uid: 'snap-doc-1' });
+  doc.data.name = 'Snap Initial';
+  doc.data.email = 'snap@example.com';
+  doc.data.age = 20;
+  await doc.save();
+
+  const seenNames: string[] = [];
+  const consumer = (async (): Promise<void> => {
+    for await (const current of doc.snapshot) {
+      if (current.exists) {
+        seenNames.push(current.data.name);
+        if (current.data.name === 'Snap Updated') {
+          break;
+        }
+      }
+    }
+  })();
+
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  doc.data.name = 'Snap Updated';
+  await doc.save();
+  await consumer;
+
+  if (seenNames[0] !== 'Snap Initial' || !seenNames.includes('Snap Updated')) {
+    throw new Error(`Unexpected doc.snapshot sequence: ${seenNames.join(', ')}`);
+  }
+  console.log('✓ doc.snapshot generator works and cleans up on break');
+
+  class OrderedUserDocument extends UserDocument {
+    public static override pathTemplate = 'test_order/{uid}';
+  }
+
+  class OrderedUserCollection extends FirestoreCollection<never, UserKey, UserData, OrderedUserDocument> {
+    public static pathTemplate = 'test_order';
+    public static documentClass = OrderedUserDocument;
+  }
+
+  const seed = new OrderedUserCollection();
+  const existing = await seed.get();
+  if (existing.length > 0) {
+    await batchDelete(existing);
+  }
+
+  await seed.set('u-mid', {
+    name: 'Mid',
+    email: 'mid@example.com',
+    age: 30,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  await seed.set('u-old', {
+    name: 'Old',
+    email: 'old@example.com',
+    age: 50,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  const ordered = new OrderedUserCollection({ orderBy: ['age', 'asc'] });
+  const yieldedOrders: number[][] = [];
+  let watchCount = 0;
+
+  const unsubscribe = ordered.watch(() => {
+    watchCount++;
+  });
+
+  const colConsumer = (async (): Promise<void> => {
+    for await (const docs of ordered.snapshot) {
+      yieldedOrders.push(docs.map((d) => d.data.age));
+    }
+  })();
+
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await seed.set('u-young', {
+    name: 'Young',
+    email: 'young@example.com',
+    age: 10,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  const midDoc = ordered.find('u-mid');
+  if (!midDoc) {
+    throw new Error('Expected u-mid to be in ordered collection');
+  }
+  midDoc.data.age = 60;
+  await midDoc.save();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  unsubscribe();
+  ordered.unwatch();
+  await colConsumer;
+
+  const finalAges = ordered.toArray().map((d) => d.data.age);
+  if (finalAges.join(',') !== '10,50,60') {
+    throw new Error(`Expected ordered ages 10,50,60, got ${finalAges.join(',')}`);
+  }
+  if (watchCount < 3 || yieldedOrders.length < 3 || yieldedOrders[yieldedOrders.length - 1].join(',') !== '10,50,60') {
+    throw new Error(`Unexpected collection snapshot/watch updates: ${JSON.stringify(yieldedOrders)}`);
+  }
+
+  await batchDelete(ordered.toArray());
+  await doc.delete();
+  console.log('✓ Collection snapshot, watch sharing & orderBy sync passed');
+}
+
+async function testBatchAndStateRestore(): Promise<void> {
+  console.log('\n=== Testing batchSave, collection.save, collection.delete & State Restore ===');
+
+  const d1 = new RichDocument({ id: 'batch-1' });
+  d1.data.count = 1;
+  const d2 = new RichDocument({ id: 'batch-2' });
+  d2.data.count = 2;
+  await batchSave([d1, d2]);
+
+  // Saving clean docs via batchSave should be a no-op
+  await batchSave([d1, d2]);
+
+  const verify1 = new RichDocument({ id: 'batch-1' });
+  await verify1.get();
+  if (verify1.data.count !== 1) {
+    throw new Error(`Expected batch-1 count=1, got ${String(verify1.data.count)}`);
+  }
+
+  // Test captureState / restoreState with transform rollback
+  verify1.data.count = increment(2);
+  const state = verify1.captureState();
+  const uncommittedBatch = writeBatch(db);
+  await verify1.save(false, uncommittedBatch);
+  // Simulate failed commit without committing uncommittedBatch
+  verify1.restoreState(state);
+
+  if (!verify1.isDirty || !('count' in verify1.data)) {
+    throw new Error('restoreState should restore dirty state and transform field');
+  }
+  await verify1.save();
+  await verify1.get();
+  if (verify1.data.count !== 3) {
+    throw new Error(`Expected count=3 after restored save, got ${String(verify1.data.count)}`);
+  }
+
+  class RichCollection extends FirestoreCollection<never, { id: string }, RichData, RichDocument> {
+    public static pathTemplate = 'test_rich';
+    public static documentClass = RichDocument;
+  }
+
+  const col = new RichCollection();
+  await col.get();
+  const c1 = col.find('batch-1');
+  if (!c1) {
+    throw new Error('Expected batch-1 in RichCollection');
+  }
+  c1.data.meta.note = 'tx-saved';
+  await col.save();
+
+  const checkTx = new RichDocument({ id: 'batch-1' });
+  await checkTx.get();
+  if (checkTx.data.meta.note !== 'tx-saved') {
+    throw new Error('collection.save() did not persist changes');
+  }
+
+  await col.delete('batch-1');
+  if (c1.exists || col.find('batch-1') !== undefined) {
+    throw new Error('collection.delete() should mark cached document exists=false and remove from map');
+  }
+
+  await batchDelete([d2]);
+  console.log('✓ batchSave, collection.save, collection.delete & state restore passed');
+}
+
 // Cleanup function to clear all test data before tests
 async function cleanupTestData(): Promise<void> {
   console.log('\n=== Cleaning up existing test data ===');
@@ -402,6 +701,9 @@ async function runTests(): Promise<void> {
     await testChangeTracking();
     await testRealtime();
     await testCollectionInheritance();
+    await testFieldValueAndDeleteField();
+    await testSnapshotAndRealtimeOrdering();
+    await testBatchAndStateRestore();
 
     console.log('\n✅ All tests passed!');
     process.exit(0);
