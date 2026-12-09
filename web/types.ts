@@ -1,7 +1,7 @@
 import type { FirestoreBasePrimitive } from '../shared/types.js';
 import type { Timestamp, VectorValue, FieldValue } from 'firebase/firestore';
 
-export type { FirestoreKey } from '../shared/types.js';
+export type { DocumentSaveState, FirestoreKey } from '../shared/types.js';
 export { FirestoreDocumentError } from '../shared/types.js';
 
 /**

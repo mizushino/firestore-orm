@@ -16,6 +16,9 @@
  * { id: 'user123' }            // String ID
  * { id: 123 }                  // Numeric ID
  * { id: 1234567890123456789n } // BigInt ID
+ *
+ * Note: keys parsed from a path (e.g. documents loaded through a collection) always hold strings,
+ * since the path does not record the original type.
  */
 export type FirestoreKey = Record<string, string | number | bigint>;
 
@@ -33,4 +36,18 @@ export class FirestoreDocumentError extends Error {
     super(message);
     this.name = 'FirestoreDocumentError';
   }
+}
+
+/**
+ * Snapshot of a document's change-tracking state, from `captureState()`
+ */
+export interface DocumentSaveState {
+  /** Snapshot counter at capture: state is not restored once newer server data arrived */
+  readonly snapshotSeq: number;
+  /** Fields holding FieldValue transforms, which a save removes from the data */
+  readonly transforms: Readonly<Record<string, unknown>>;
+  readonly original: Readonly<Record<string, unknown>>;
+  readonly staleFields: readonly string[];
+  readonly updatedAll: boolean;
+  readonly exists: boolean;
 }
