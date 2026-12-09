@@ -247,10 +247,17 @@ export class FirestoreCollection<
 
   /**
    * Gets documents from Firestore
+   * @param transaction - Optional transaction to use for the read
+   *                      (a boolean is accepted as `cache` for backward compatibility)
    * @param cache - If true and already loaded, skip loading
    * @returns Array of documents
    */
-  public async get(cache = false): Promise<Document[]> {
+  public async get(transaction?: Transaction | boolean, cache = false): Promise<Document[]> {
+    if (typeof transaction === 'boolean') {
+      cache = transaction;
+      transaction = undefined;
+    }
+
     if (cache && this.isLoaded && this._cachedDocuments) {
       return this._cachedDocuments;
     }
@@ -259,7 +266,7 @@ export class FirestoreCollection<
       return [];
     }
 
-    const snapshot = await this.query.get();
+    const snapshot = await (transaction ? transaction.get(this.query) : this.query.get());
     if (!snapshot.docs) {
       return [];
     }
@@ -377,14 +384,15 @@ export class FirestoreCollection<
   /**
    * Gets all documents as an array, loading if necessary
    * @param force - If true, reload even if already loaded
+   * @param transaction - Optional transaction to use for the read
    * @returns Array of all documents
    */
-  public async docs(force = false): Promise<Document[]> {
+  public async docs(force = false, transaction?: Transaction): Promise<Document[]> {
     if (this.isLoaded && !force) {
       return this.toArray();
     }
 
-    await this.get();
+    await this.get(transaction);
     return this.toArray();
   }
 

@@ -372,6 +372,48 @@ async function testCollectionInheritance(): Promise<void> {
   console.log('\n✓ Collection inheritance test completed');
 }
 
+// Test collection get within a transaction
+async function testCollectionTransaction(): Promise<void> {
+  console.log('\n=== Testing Collection get with Transaction ===');
+
+  const expected = new UserCollection();
+  await expected.get();
+
+  const count = await db.runTransaction(async (transaction) => {
+    const users = new UserCollection();
+    const docs = await users.get(transaction);
+
+    // Write within the same transaction (reads must come before writes)
+    for (const user of docs) {
+      user.data.age += 1;
+      await user.save(false, transaction);
+    }
+    return docs.length;
+  });
+
+  if (count !== expected.documents.size) {
+    throw new Error(`Expected ${expected.documents.size} documents in transaction, got ${count}`);
+  }
+  console.log(`✓ Read ${count} documents within transaction`);
+
+  const verify = new UserCollection();
+  await verify.get();
+  for (const [id, user] of verify.documents) {
+    const before = expected.documents.get(id);
+    if (!before || user.data.age !== before.data.age + 1) {
+      throw new Error(`Transactional update failed for ${id}`);
+    }
+  }
+  console.log('✓ Transactional updates applied');
+
+  // Backward compatibility: boolean first argument is treated as cache
+  const cached = await verify.get(true);
+  if (cached.length !== verify.documents.size) {
+    throw new Error('get(true) should return cached documents');
+  }
+  console.log('✓ get(true) still works as cache flag');
+}
+
 // Cleanup function to clear all test data before tests
 async function cleanupTestData(): Promise<void> {
   console.log('\n=== Cleaning up existing test data ===');
@@ -396,6 +438,7 @@ async function runTests(): Promise<void> {
     await testChangeTracking();
     await testRealtime();
     await testCollectionInheritance();
+    await testCollectionTransaction();
 
     console.log('\n✅ All tests passed!');
     process.exit(0);
