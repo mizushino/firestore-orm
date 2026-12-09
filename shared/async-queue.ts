@@ -7,7 +7,7 @@
  */
 export class AsyncQueue<T> {
   private queue: T[] = [];
-  private resolvers: ((value: T) => void)[] = [];
+  private resolvers: { resolve: (value: T) => void; reject: (reason: Error) => void }[] = [];
 
   /**
    * Adds an item to the queue
@@ -22,11 +22,9 @@ export class AsyncQueue<T> {
    * queue.enqueue('item2');
    */
   enqueue(item: T): void {
-    if (this.resolvers.length > 0) {
-      const resolve = this.resolvers.shift();
-      if (resolve) {
-        resolve(item);
-      }
+    const resolver = this.resolvers.shift();
+    if (resolver) {
+      resolver.resolve(item);
     } else {
       this.queue.push(item);
     }
@@ -49,8 +47,8 @@ export class AsyncQueue<T> {
       return Promise.resolve(this.queue.shift() as T);
     }
 
-    return new Promise<T>((resolve) => {
-      this.resolvers.push(resolve);
+    return new Promise<T>((resolve, reject) => {
+      this.resolvers.push({ resolve, reject });
     });
   }
 
@@ -65,9 +63,14 @@ export class AsyncQueue<T> {
 
   /**
    * Clears all items from the queue and cancels pending dequeue operations
+   * Pending `dequeue()` promises are rejected.
    */
   clear(): void {
+    const resolvers = this.resolvers;
     this.queue = [];
     this.resolvers = [];
+    for (const { reject } of resolvers) {
+      reject(new Error('AsyncQueue was cleared'));
+    }
   }
 }
